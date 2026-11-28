@@ -1,0 +1,47 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Usage: ytdl <url> [video|audio]
+set -uo pipefail
+
+URL="${1:-}"
+MODE="${2:-}"
+OUT_DIR="$HOME/storage/downloads/YouTube"
+mkdir -p "$OUT_DIR"
+
+if [[ -z "$URL" ]]; then
+  read -rp "Paste a YouTube URL: " URL
+fi
+
+if [[ "$URL" == "update" ]]; then
+  pip install -U "yt-dlp[default]"; exit $?
+fi
+
+if [[ -z "$MODE" ]]; then
+  echo "URL: $URL"
+  echo "  1) Video (best quality, MP4)"
+  echo "  2) Video (720p max, smaller file)"
+  echo "  3) Audio only (MP3)"
+  echo "  4) Cancel"
+  read -rp "Choose [1]: " c
+  case "${c:-1}" in
+    1) MODE=video ;;
+    2) MODE=video720 ;;
+    3) MODE=audio ;;
+    *) echo "Cancelled."; exit 0 ;;
+  esac
+fi
+
+case "$MODE" in
+  video)    ARGS=(-f "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b" --merge-output-format mp4) ;;
+  video720) ARGS=(-f "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720]/b" --merge-output-format mp4) ;;
+  audio)    ARGS=(-x --audio-format mp3 --audio-quality 0) ;;
+  *) echo "Unknown mode: $MODE (use video|video720|audio)"; exit 1 ;;
+esac
+
+if yt-dlp "${ARGS[@]}" "$URL"; then
+  # Make new files show up in Gallery/Music apps (needs Termux:API, optional)
+  command -v termux-media-scan >/dev/null && termux-media-scan -r "$OUT_DIR" >/dev/null 2>&1
+  echo; echo "Saved to Downloads/YouTube"
+else
+  echo; echo "Download failed. Try 'ytdl update' and retry."
+fi
+read -rp "Press Enter to close..." _
