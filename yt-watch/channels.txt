@@ -1,3 +1,0 @@
-# One creator per line: @handle, channel URL, or channel ID (UC...).
-# Lines starting with # are ignored.
-@mkbhd
