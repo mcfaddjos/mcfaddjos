@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Driving Router</title>
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<style>
+  html, body, #map { margin: 0; height: 100%; font-family: system-ui, sans-serif; }
+  #panel { position: absolute; left: 10px; right: 10px; bottom: 14px; max-width: 460px; margin: auto;
+           background: #fff; border-radius: 14px; box-shadow: 0 4px 18px rgba(0,0,0,.25); padding: 12px 14px; }
+  #eta { font-size: 26px; font-weight: 700; }
+  #sub, #step { color: #444; margin-top: 2px; }
+  #step { font-size: 17px; color: #111; margin-top: 6px; }
+  #banner { display: none; position: absolute; top: 12px; left: 50%; transform: translateX(-50%);
+            background: #1a73e8; color: #fff; padding: 8px 14px; border-radius: 20px; font-weight: 600; }
+  .row { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+  button { flex: 1; padding: 10px; border: 0; border-radius: 10px; background: #eef2f7; font-size: 15px; }
+  button.on { background: #1a73e8; color: #fff; }
+  .me { width: 18px; height: 18px; border-radius: 50%; background: #1a73e8; border: 3px solid #fff;
+        box-shadow: 0 0 0 2px rgba(26,115,232,.4); }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="banner"></div>
+<div id="panel">
+  <div id="eta">Tap the map to set a destination</div>
+  <div id="sub">Waiting for GPS…</div>
+  <div id="step"></div>
+  <div class="row">
+    <button id="follow" class="on">Follow</button>
+    <button id="traffic" class="on">Traffic</button>
+    <button id="voice" class="on">Voice</button>
+    <button id="clear">Clear</button>
+  </div>
+</div>
+<script>
+const OFF_ROUTE_M = 60, OFF_ROUTE_FIXES = 3, REROUTE_COOLDOWN_MS = 15000;
+const REFRESH_MS = 120000, SWITCH_IF_SAVES_S = 60;
+
+const map = new maplibregl.Map({
+  container: "map", center: [-98.5, 39.8], zoom: 4,
+  style: { version: 8,
+    sources: { osm: { type: "raster", tileSize: 256, attribution: "© OpenStreetMap contributors",
+                      tiles: ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"] } },
+    layers: [{ id: "osm", type: "raster", source: "osm" }] },
+});
+
+let me = null, dest = null, routes = [], active = null, offCount = 0, lastReroute = 0;
+let follow = true, showTraffic = true, voice = true, trafficEnabled = false, tileVersion = Date.now();
+const meMarker = new maplibregl.Marker({ element: Object.assign(document.createElement("div"), { className: "me" }) });
+const destMarker = new maplibregl.Marker({ color: "#d93025" });
+const $ = (id) => document.getElementById(id);
+
+// ---------- helpers ----------
+function decode(str, precision = 6) {
+  const f = 10 ** precision, out = []; let i = 0, lat = 0, lon = 0;
+  while (i < str.length) {
+    for (const k of [0, 1]) {
+      let shift = 0, result = 0, b;
+      do { b = str.charCodeAt(i++) - 63; result |= (b & 31) << shift; shift += 5; } while (b >= 32);
+      const d = result & 1 ? ~(result >> 1) : result >> 1;
+      if (k === 0) lat += d; else lon += d;
+    }
+    out.push([lon / f, lat / f]);
+  }
+  return out;
+}
+function distToLineM([lon, lat], line) {
+  const kx = 111320 * Math.cos(lat * Math.PI / 180), ky = 110540; let best = Infinity;
+  for (let i = 0; i < line.length - 1; i++) {
+    const ax = (line[i][0] - lon) * kx, ay = (line[i][1] - lat) * ky;
+    const bx = (line[i + 1][0] - lon) * kx, by = (line[i + 1][1] - lat) * ky;
+    const dx = bx - ax, dy = by - ay, len = dx * dx + dy * dy;
+    const t = len ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / len)) : 0;
+    best = Math.min(best, Math.hypot(ax + t * dx, ay + t * dy));
+  }
+  return best;
+}
+function overlap(line, ref) {   // share of points on `line` within 30 m of `ref`
+  const step = Math.max(1, Math.floor(line.length / 40)); let hit = 0, n = 0;
+  for (let i = 0; i < line.length; i += step, n++) if (distToLineM(line[i], ref) < 30) hit++;
+  return n ? hit / n : 0;
+}
+const minutes = (r) => r.with_traffic_min ?? r.free_flow_min;
+function say(text) {
+  if (!voice || !window.speechSynthesis) return;
+  speechSynthesis.cancel(); speechSynthesis.speak(new SpeechSynthesisUtterance(text));
+}
+function flash(text) {
+  $("banner").textContent = text; $("banner").style.display = "block";
+  clearTimeout(flash.t); flash.t = setTimeout(() => ($("banner").style.display = "none"), 5000);
+}
+
+// ---------- traffic overlay ----------
+function setTrafficLayer() {
+  if (map.getLayer("traffic")) map.removeLayer("traffic");
+  if (map.getSource("traffic")) map.removeSource("traffic");
+  if (!trafficEnabled || !showTraffic) return;
+  map.addSource("traffic", { type: "raster", tileSize: 256,
+    tiles: [`${location.origin}/traffic-tiles/{z}/{x}/{y}.png?v=${tileVersion}`] });
+  map.addLayer({ id: "traffic", type: "raster", source: "traffic", paint: { "raster-opacity": 0.85 } },
+               map.getLayer("alts") ? "alts" : undefined);
+}
+
+// ---------- routing ----------
+async function fetchRoutes() {
+  const origin = { lat: me.lat, lon: me.lon };
+  if (me.heading != null && me.speed > 3) origin.heading = me.heading;
+  const r = await fetch("/route", { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ origin, destination: dest }) });
+  if (!r.ok) throw new Error((await r.json()).detail || r.statusText);
+  const data = await r.json();
+  return data.routes.map((rt) => ({ ...rt, line: rt.shapes.flatMap((s) => decode(s)) }));
+}
+function draw() {
+  const fc = (rs) => ({ type: "FeatureCollection",
+    features: rs.map((r) => ({ type: "Feature", geometry: { type: "LineString", coordinates: r.line } })) });
+  const alts = routes.filter((r) => r !== active);
+  for (const [id, data, color, width] of [["alts", fc(alts), "#9aa0a6", 5], ["active", fc(active ? [active] : []), "#1a73e8", 7]]) {
+    if (map.getSource(id)) map.getSource(id).setData(data);
+    else {
+      map.addSource(id, { type: "geojson", data });
+      map.addLayer({ id, type: "line", source: id, layout: { "line-cap": "round", "line-join": "round" },
+                     paint: { "line-color": color, "line-width": width } });
+    }
+  }
+  if (!active) { $("eta").textContent = "Tap the map to set a destination"; $("step").textContent = ""; return; }
+  const m = minutes(active), arrive = new Date(Date.now() + m * 60000);
+  $("eta").textContent = `${Math.round(m)} min · ${(active.km * 0.621).toFixed(1)} mi`;
+  $("sub").textContent = `Arrive ${arrive.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` +
+    (active.with_traffic_min != null ? ` · ${Math.round(active.with_traffic_min - active.free_flow_min)} min traffic delay` : "") +
+    (active.label === "avoids traffic" ? " · avoiding a jam" : "");
+  $("step").textContent = active.steps[1] || active.steps[0] || "";
+}
+async function route(reason) {
+  if (!me || !dest) return;
+  if (reason === "reroute") lastReroute = Date.now();
+  offCount = 0;
+  try {
+    const fresh = await fetchRoutes();
+    if (!fresh.length) return;
+    if (reason === "refresh" && active) {
+      // Fresh routes start where you are now, so find the one that follows your current route.
+      const current = fresh.map((r) => [r, overlap(r.line, active.line)])
+                           .filter(([, o]) => o > 0.85).sort((a, b) => b[1] - a[1])[0]?.[0];
+      routes = fresh;
+      const gain = current ? (minutes(current) - minutes(fresh[0])) * 60 : 0;
+      if (current && current !== fresh[0] && gain >= SWITCH_IF_SAVES_S) {
+        active = fresh[0];
+        const msg = `Faster route found, saves ${Math.round(gain / 60)} minutes`;
+        flash(msg); say(msg);
+      } else active = current || fresh[0];
+    } else {
+      routes = fresh; active = fresh[0];
+      if (reason === "reroute") { flash("Rerouted"); say("Rerouting"); }
+    }
+    draw();
+  } catch (e) { flash(`Route failed: ${e.message}`); }
+}
+
+// ---------- GPS ----------
+navigator.geolocation.watchPosition((pos) => {
+  const c = pos.coords, first = !me;
+  me = { lat: c.latitude, lon: c.longitude, heading: c.heading, speed: c.speed, acc: c.accuracy };
+  meMarker.setLngLat([me.lon, me.lat]).addTo(map);
+  if (!active) $("sub").textContent = `GPS ±${Math.round(me.acc)} m`;
+  if (first) map.jumpTo({ center: [me.lon, me.lat], zoom: 14 });
+  else if (follow) map.easeTo({ center: [me.lon, me.lat], duration: 600 });
+
+  // Left the route? Reroute after a few consistent off-route fixes.
+  if (active && me.acc < 50) {
+    offCount = distToLineM([me.lon, me.lat], active.line) > OFF_ROUTE_M ? offCount + 1 : 0;
+    if (offCount >= OFF_ROUTE_FIXES && Date.now() - lastReroute > REROUTE_COOLDOWN_MS) route("reroute");
+  }
+}, (err) => {
+  if (me) return;  // brief signal loss mid-drive: keep the last fix and the ETA on screen
+  $("sub").textContent = err.code === 1 ? "Location blocked: allow it, and open over HTTPS or localhost"
+                                       : "Waiting for GPS signal…";
+},
+{ enableHighAccuracy: true, maximumAge: 2000 });
+
+// Every 2 minutes: refresh the traffic overlay and look for a faster route.
+setInterval(() => {
+  tileVersion = Date.now(); setTrafficLayer();
+  if (active) route("refresh");
+}, REFRESH_MS);
+
+// ---------- UI ----------
+map.on("load", async () => {
+  trafficEnabled = (await (await fetch("/health")).json()).traffic_enabled;
+  if (!trafficEnabled) $("traffic").textContent = "No traffic key";
+  setTrafficLayer();
+});
+map.on("click", (e) => {
+  dest = { lat: e.lngLat.lat, lon: e.lngLat.lng };
+  destMarker.setLngLat(e.lngLat).addTo(map);
+  if (!me) { flash("Waiting for GPS…"); return; }
+  route("new");
+});
+map.on("dragstart", () => { follow = false; $("follow").classList.remove("on"); });
+const toggle = (id, fn) => $(id).onclick = () => { $(id).classList.toggle("on", fn()); };
+toggle("follow", () => { follow = !follow; if (follow && me) map.easeTo({ center: [me.lon, me.lat] }); return follow; });
+toggle("traffic", () => { showTraffic = !showTraffic; setTrafficLayer(); return showTraffic; });
+toggle("voice", () => (voice = !voice));
+$("clear").onclick = () => { dest = null; routes = []; active = null; destMarker.remove(); draw(); };
+</script>
+</body>
+</html>
