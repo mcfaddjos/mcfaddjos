@@ -1,0 +1,29 @@
+services:
+  valhalla:
+    image: ghcr.io/valhalla/valhalla-scripted:latest
+    ports:
+      - "8002:8002"
+    volumes:
+      - ./valhalla_data:/custom_files
+    environment:
+      # OSM extract to build routing tiles from (first start takes a while).
+      - tile_urls=${OSM_EXTRACT_URL}
+      - serve_tiles=True
+      - build_admins=True
+      - build_time_zones=True
+      - use_tiles_ignore_pbf=True   # reuse built tiles on restart
+    restart: unless-stopped
+
+  router:
+    build: ./router
+    ports:
+      - "8000:8000"
+    environment:
+      - VALHALLA_URL=http://valhalla:8002
+      - TOMTOM_API_KEY=${TOMTOM_API_KEY:-}
+      - DB_PATH=/data/traffic.sqlite
+    volumes:
+      - ./router_data:/data
+    depends_on:
+      - valhalla
+    restart: unless-stopped
